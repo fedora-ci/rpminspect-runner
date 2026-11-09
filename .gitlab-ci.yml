@@ -1,14 +1,77 @@
 ---
 include:
   - project: osci/deployments/ci-deployment-templates
-    file: build-upload-image-template.yml
+    file:
+      - common-cicd-vars.yml
+      - build-upload-image-template.yml
 
 variables:
   CI_REGISTRY_REPO: rpminspect
   DOCKERFILE_PATH: $CI_PROJECT_DIR/Dockerfile.rhel
 
-build-and-upload-image:
-  extends: .build-and-upload-image
+# TEMPORARY: build the RHEL 9 and RHEL 10 based images side by side (one job per
+# RHEL major version), so we can quickly go back to the RHEL 9 one if the RHEL 10
+# one doesn't work as expected. Once we've confirmed that everything works with
+# the RHEL 10 based image, drop the RHEL 9 build: remove the parallel matrix and
+# the RHEL 9 special-casing below, and make RHEL 10 the default (latest, <sha>,
+# <calver>-<sha> tags) in Dockerfile.rhel (BASE_IMAGE_TAG) and in this file.
+#
+# Same tag scheme as osci/base:
+#
+#            RHEL 9 (base image :latest)        RHEL 10 (base image :10)
+#   push     latest                             10
+#            <sha>                              10-<sha>
+#            <calver>-<sha>                     <calver>-10-<sha>
+#   MR       mr-<iid>                           10-mr-<iid>
+#            mr-<iid>-<sha>                     10-mr-<iid>-<sha>
+#            mr-<sha>                           10-mr-<sha>
+#
+# Only the build matrix and the tagging logic live here. The rest of the job
+# (rules, buildah image, runner tags, registry auth, final "Image pushed to"
+# message) is inherited from the .mr-build-and-upload-image and
+# .build-and-upload-image templates in ci-deployment-templates.
+.rhel-image:
+  parallel:
+    matrix:
+      - RHEL_MAJOR: ["9", "10"]
+  script:
+    - |
+      set -eu
+      # $image (registry/namespace/repo) is set by the template's before_script.
+
+      # RHEL 9 is the default: it uses the base image's :latest and unprefixed tags.
+      if [ "$RHEL_MAJOR" = "9" ]; then
+        base_image_tag=latest
+        prefix=""
+        floating_tag=latest
+      else
+        base_image_tag="$RHEL_MAJOR"
+        prefix="${RHEL_MAJOR}-"
+        floating_tag="$RHEL_MAJOR"
+      fi
+
+      if [ -n "${CI_MERGE_REQUEST_IID:-}" ]; then
+        tags="${prefix}mr-${CI_MERGE_REQUEST_IID} ${prefix}mr-${CI_MERGE_REQUEST_IID}-${CI_COMMIT_SHORT_SHA} ${prefix}mr-${CI_COMMIT_SHORT_SHA}"
+      else
+        # $calver is set by the template's before_script (push job only).
+        tags="${calver}-${prefix}${CI_COMMIT_SHORT_SHA} ${prefix}${CI_COMMIT_SHORT_SHA} ${floating_tag}"
+      fi
+
+      tag_args=""
+      for t in $tags; do tag_args="$tag_args --tag ${image}:${t}"; done
+      # shellcheck disable=SC2086 # tag_args are controlled, intentional splitting
+      buildah build \
+        --build-arg "BASE_IMAGE_TAG=${base_image_tag}" \
+        --file "$DOCKERFILE_PATH" \
+        $tag_args \
+        "$BUILD_CONTEXT"
+      for t in $tags; do buildah push "${image}:${t}"; done
 
 mr-build-and-upload-image:
-  extends: .mr-build-and-upload-image
+  extends: [.mr-build-and-upload-image, .rhel-image]
+
+build-and-upload-image:
+  extends: [.build-and-upload-image, .rhel-image]
+  # Nothing consumes the template's calver.env dotenv report, and this job's
+  # script doesn't write it (the two matrix jobs would also clash on the name).
+  artifacts: null
